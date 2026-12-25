@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>ESP32-S3 RF24 Web Flasher & OTG Lab</title>
+  <style>
+    :root{--bg:#0b0f14;--card:#121821;--card2:#18202c;--border:#243041;--text:#e6edf3;--muted:#8b9bb0;--accent:#22d3ee;--ok:#22c55e;--warn:#f59e0b}
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);padding:18px;display:flex;justify-content:center}
+    .wrap{width:100%;max-width:740px;display:flex;flex-direction:column;gap:14px}
+    .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px}
+    h1{font-size:1.2rem}
+    p{color:var(--muted);font-size:.85rem;margin-top:4px}
+    .row{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
+    button{background:var(--card2);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:10px 14px;font-weight:600;cursor:pointer}
+    button.primary{background:var(--accent);color:#041318;border-color:var(--accent)}
+    button.ok{background:var(--ok);color:#05200e;border-color:var(--ok)}
+    .bar{height:10px;background:#090d12;border:1px solid var(--border);border-radius:999px;overflow:hidden;margin-top:12px}
+    .fill{height:100%;width:0%;background:var(--accent);transition:width .15s ease}
+    pre{margin-top:12px;background:#080c10;border:1px solid var(--border);border-radius:10px;padding:12px;min-height:180px;max-height:320px;overflow:auto;font-size:.78rem;color:#cbd5e1;white-space:pre-wrap}
+    .note{font-size:.78rem;color:var(--warn);margin-top:10px}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>ESP32-S3 RF24 Web Flasher + OTG Control</h1>
+      <p>Binary: <code>./firmware/esp32s3-rf24-merged.bin</code> @ <code>0x0</code> • Chrome / Edge / Brave (HTTPS)</p>
+      <div class="row">
+        <button id="btnFlash" class="primary">1. Flash Firmware (esptool-js)</button>
+        <button id="btnConnect" class="ok">2. Connect OTG Serial</button>
+        <button id="btnDisconnect">Disconnect OTG</button>
+      </div>
+      <div class="bar"><div id="prog" class="fill"></div></div>
+      <div class="note">Rule: Flash karte waqt OTG Serial disconnected rakho; flash ke baad re-connect karo.</div>
+    </div>
+
+    <div class="card">
+      <strong>OTG Commands (First Command Arms IDLE-LOCK)</strong>
+      <div class="row">
+        <button onclick="sendCmd('s')">Status (s)</button>
+        <button onclick="sendCmd('0')">Mode 0 • BLE (0)</button>
+        <button onclick="sendCmd('1')">Mode 1 • Full (1)</button>
+        <button onclick="sendCmd('t')">Toggle Carrier (t)</button>
+        <button onclick="sendCmd('r')">Reinit RF24 (r)</button>
+      </div>
+      <pre id="log">Ready.\n</pre>
+    </div>
+  </div>
+
+  <script type="module">
+    import { ESPLoader, Transport } from "https://unpkg.com/esptool-js@0.4.3/bundle.js";
+
+    const logEl = document.getElementById("log");
+    const progEl = document.getElementById("prog");
+    const log = (m) => { logEl.textContent += m + "\n"; logEl.scrollTop = logEl.scrollHeight; };
+
+    let serialPort = null;
+    let reader = null;
+    let readLoopActive = false;
+
+    async function disconnectSerial() {
+      readLoopActive = false;
+      try { if (reader) { await reader.cancel(); reader = null; } } catch {}
+      try { if (serialPort) { await serialPort.close(); serialPort = null; } } catch {}
+      log("[OTG] Disconnected");
+    }
+
+    window.sendCmd = async (cmd) => {
+      if (!serialPort || !serialPort.writable) return log("[OTG] Not connected");
+      const writer = serialPort.writable.getWriter();
+      await writer.write(new TextEncoder().encode(cmd + "\n"));
+      writer.releaseLock();
+      log("[TX] " + cmd);
+    };
+
+    document.getElementById("btnConnect").addEventListener("click", async () => {
+      if (!("serial" in navigator)) return log("[ERR] Web Serial not supported in this browser");
+      await disconnectSerial();
+      serialPort = await navigator.serial.requestPort();
+      await serialPort.open({ baudRate: 115200 });
+      log("[OTG] Connected @ 115200");
+
+      readLoopActive = true;
+      const decoder = new TextDecoder();
+      while (serialPort.readable && readLoopActive) {
+        reader = serialPort.readable.getReader();
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value) log("[RX] " + decoder.decode(value).trim());
+          }
+        } catch (e) {
+          if (readLoopActive) log("[OTG ERR] " + e.message);
+          break;
+        } finally {
+          reader.releaseLock();
+        }
+      }
+    });
+
+    document.getElementById("btnDisconnect").addEventListener("click", disconnectSerial);
+
+    document.getElementById("btnFlash").addEventListener("click", async () => {
+      if (!("serial" in navigator)) return log("[ERR] Web Serial not supported");
+      await disconnectSerial();
+      progEl.style.width = "0%";
+
+      const port = await navigator.serial.requestPort();
+      const transport = new Transport(port, true);
+      const terminal = {
+        clean() {},
+        writeLine(d) { log("[ESP] " + d); },
+        write(d) { logEl.textContent += d; }
+      };
+
+      const loader = new ESPLoader({ transport, baudrate: 115200, romBaudrate: 921600, terminal });
+      try {
+        log("[FLASH] Connecting to ROM bootloader...");
+        await loader.main();
+        const res = await fetch("./firmware/esp32s3-rf24-merged.bin", { cache: "no-store" });
+        if (!res.ok) throw new Error("Binary fetch failed: HTTP " + res.status);
+        const buf = new Uint8Array(await res.arrayBuffer());
+
+        let binaryStr = "";
+        for (let i = 0; i < buf.length; i++) binaryStr += String.fromCharCode(buf[i]);
+
+        log(`[FLASH] Writing ${buf.length} bytes at 0x0...`);
+        await loader.writeFlash({
+          fileArray: [{ data: binaryStr, address: 0x0 }],
+          flashSize: "keep",
+          flashMode: "keep",
+          flashFreq: "keep",
+          eraseAll: false,
+          compress: true,
+          reportProgress: (_, written, total) => {
+            progEl.style.width = Math.round((written / total) * 100) + "%";
+          }
+        });
+        log("[FLASH] Done! Hard-reset/replug ESP32-S3, then click Connect OTG Serial.");
+      } catch (e) {
+        log("[FLASH ERR] " + e.message);
+      } finally {
+        try { await transport.disconnect(); } catch {}
+      }
+    });
+  </script>
+</body>
+</html>
